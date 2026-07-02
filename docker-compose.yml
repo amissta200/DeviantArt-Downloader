@@ -9,34 +9,22 @@ services:
       - CLIENT_SECRET=${SECRET}
       - USERNAME=${USER}
       - SAVE_DIR=/downloads
-      - DB_PATH=/downloads/deviantart.db
-      - LOG_PATH=/downloads/downloader.log
+      - DB_PATH=/db/deviantart.db
+      - LOG_PATH=/db/downloader.log
       - SLEEP_TIME=2.5
       - MAX_RETRIES=10
       - RATE_LIMIT_SLEEP=120
       - FORCE_RECHECK=false
       - DOWNLOAD_SUBSCRIPTIONS=false
-      - DEBUG_MODE=false
+      - DEBUG_MODE=true
     ports:
       - "8080:8080"
     volumes:
       - ./downloads:/downloads
-    depends_on:
-      - autotagger-deviantart
+      - "C:/Users/user/Desktop/Docker/deviantart-downloader/db:/db"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://autotagger-deviantart:5000"]
+      test: ["CMD", "curl", "-f", "http://10.10.10.178:5000"]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 20s
-  autotagger-deviantart:
-      container_name: autotagger-deviantart
-      restart: unless-stopped
-      image: ghcr.io/danbooru/autotagger
-      # deploy:
-      #   resources:
-      #     reservations:
-      #       devices:
-      #         - driver: nvidia
-      #           count: all
-      #           capabilities: [gpu]

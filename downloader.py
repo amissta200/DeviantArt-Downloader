@@ -31,7 +31,6 @@ DOWNLOAD_SUBSCRIPTIONS = os.getenv("DOWNLOAD_SUBSCRIPTIONS", "false").lower() ==
 DEBUG_MODE = os.getenv("DEBUG_MODE", "false").lower() == "true"
 TOKEN_FILE = os.path.join(SAVE_DIR, "tokens.json")
 
-# OAuth redirect — must match what you registered in your DeviantArt app settings
 REDIRECT_URI = os.getenv("REDIRECT_URI", "http://localhost:8080/callback")
 OAUTH_SCOPE = "basic browse"
 
@@ -142,9 +141,8 @@ def load_tokens():
         return None, None
 
 # --------------------------
-# OAuth2 Authorization Code Flow
+# PKCE helpers
 # --------------------------
-
 def generate_pkce():
     code_verifier = secrets.token_urlsafe(64)
     code_challenge = base64.urlsafe_b64encode(
@@ -152,11 +150,12 @@ def generate_pkce():
     ).rstrip(b"=").decode()
     return code_verifier, code_challenge
 
-# Store verifier globally so exchange function can access it
+# --------------------------
+# OAuth2 Authorization Code Flow with PKCE
+# --------------------------
+_auth_code = None
 _code_verifier = None
 
-# Simple one-shot HTTP server to capture the OAuth callback
-_auth_code = None
 
 class _CallbackHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -165,6 +164,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         params = parse_qs(parsed.query)
         _auth_code = params.get("code", [None])[0]
         self.send_response(200)
+        self.send_header("Content-Type", "text/html")
         self.end_headers()
         self.wfile.write(b"<h1>Authorization complete. You can close this tab.</h1>")
         logging.info("✅ Authorization code received.")
@@ -192,8 +192,8 @@ def get_auth_code():
 
     parsed = urlparse(REDIRECT_URI)
     port = parsed.port or 8080
-    server = HTTPServer(("0.0.0.0", port), _CallbackHandler)
-    server.handle_request()
+    server = HTTPServer(("localhost", port), _CallbackHandler)
+    server.handle_request()  # blocks until callback arrives
     return _auth_code
 
 
@@ -204,7 +204,7 @@ def exchange_code_for_tokens(code):
         "client_secret": CLIENT_SECRET,
         "redirect_uri": REDIRECT_URI,
         "code": code,
-        "code_verifier": _code_verifier,   # ← PKCE verifier
+        "code_verifier": _code_verifier,  # PKCE verifier
     })
     r.raise_for_status()
     data = r.json()
@@ -216,7 +216,6 @@ def exchange_code_for_tokens(code):
 
 
 def refresh_access_token(refresh_token):
-    """Use the refresh token to get a new access token."""
     r = requests.post("https://www.deviantart.com/oauth2/token", data={
         "grant_type": "refresh_token",
         "client_id": CLIENT_ID,
@@ -226,7 +225,7 @@ def refresh_access_token(refresh_token):
     r.raise_for_status()
     data = r.json()
     new_access = data["access_token"]
-    new_refresh = data.get("refresh_token", refresh_token)  # DA may or may not rotate it
+    new_refresh = data.get("refresh_token", refresh_token)
     save_tokens(new_access, new_refresh)
     logging.info("🔄 Access token refreshed successfully.")
     return new_access, new_refresh
@@ -234,9 +233,8 @@ def refresh_access_token(refresh_token):
 
 def authenticate():
     """
-    Full auth flow:
-    1. Try saved tokens → attempt a refresh.
-    2. If no saved tokens, do the browser-based authorization code flow.
+    1. Try saved refresh token first.
+    2. Fall back to browser-based authorization code flow with PKCE.
     Returns (access_token, refresh_token).
     """
     access_token, refresh_token = load_tokens()
@@ -249,7 +247,6 @@ def authenticate():
         except Exception as e:
             logging.warning(f"⚠️ Refresh failed ({e}), re-authorizing via browser...")
 
-    # No valid tokens — do the full browser flow
     code = get_auth_code()
     if not code:
         raise RuntimeError("❌ Failed to obtain authorization code from DeviantArt.")
@@ -259,7 +256,8 @@ def authenticate():
 # --------------------------
 # Rate-limited GET with auto token refresh
 # --------------------------
-_refresh_token_global = None  # module-level so deviantart_get can refresh inline
+_refresh_token_global = None
+
 
 def deviantart_get(url, token, params=None):
     global _refresh_token_global
@@ -285,7 +283,7 @@ def deviantart_get(url, token, params=None):
                         continue
                     except Exception as e:
                         logging.error(f"❌ Could not refresh token: {e}")
-                        raise RuntimeError("Token refresh failed, re-run the script to re-authorize.")
+                        raise RuntimeError("Token refresh failed — re-run the script to re-authorize.")
                 else:
                     raise RuntimeError("No refresh token available — re-run the script to re-authorize.")
 
@@ -355,13 +353,12 @@ def save_deviation(token, artist, deviation):
     title = deviation.get("title", "untitled")
     content = deviation.get("content", {})
     url = deviation.get("url")
+    is_mature = deviation.get("is_mature", False)
 
-    # Known subscription → always skip first
     if is_subscription(deviation_id):
         logging.debug(f"⏩ Known subscription content skipped: {title} ({deviation_id})")
         return
 
-    # Skip already downloaded normal content
     if is_downloaded(deviation_id):
         logging.debug(f"⏩ Skipping already downloaded {deviation_id}")
         return
@@ -389,13 +386,11 @@ def save_deviation(token, artist, deviation):
 
     # Fetch metadata for tags
     meta_url = "https://www.deviantart.com/api/v1/oauth2/deviation/metadata"
-    params = {
-        "deviationids[]": deviation_id,
-        "mature_content": "true"
-    }
-
     try:
-        metadata = deviantart_get(meta_url, token, params)
+        metadata = deviantart_get(meta_url, token, {
+            "deviationids[]": deviation_id,
+            "mature_content": "true"
+        })
     except Exception as e:
         logging.error(f"❌ Failed to get metadata for {deviation_id}: {e}")
         metadata = {}
@@ -407,8 +402,10 @@ def save_deviation(token, artist, deviation):
     artist_dir = os.path.join(SAVE_DIR, artist)
     os.makedirs(artist_dir, exist_ok=True)
 
-    txt_path = os.path.join(artist_dir, f"{deviation_id}.txt")
-    img_path = os.path.join(artist_dir, f"{deviation_id}.jpg")
+    # Affix -mature suffix to filenames if applicable
+    suffix = "-mature" if is_mature else ""
+    txt_path = os.path.join(artist_dir, f"{deviation_id}{suffix}.txt")
+    img_path = os.path.join(artist_dir, f"{deviation_id}{suffix}.jpg")
 
     with open(txt_path, "w", encoding="utf-8") as f:
         f.write(f"title: {title}\n")
@@ -418,33 +415,30 @@ def save_deviation(token, artist, deviation):
 
     # Save image
     try:
-        is_mature = deviation.get("is_mature", False)
+        img_url = None
 
-        if is_mature:
-            logging.debug(f"🔞 Mature content — resolving download URL for {deviation_id}")
+        # Try content.src first (works for most deviations including mature)
+        if content and "src" in content:
+            img_url = content["src"]
 
+        # Only fall back to download API if content.src is missing
+        elif is_mature:
+            logging.debug(f"🔞 No content.src — trying download API for {deviation_id}")
             download_api = f"https://www.deviantart.com/api/v1/oauth2/deviation/download/{deviation_id}"
-            params = {"mature_content": "true"}
-
-            download_data = deviantart_get(download_api, token, params)
+            download_data = deviantart_get(download_api, token, {"mature_content": "true"})
 
             if not download_data or "src" not in download_data:
                 error_msg = download_data.get("error_description", "Unknown error") if download_data else "No response"
                 logging.warning(f"⚠️ Download API failed for {deviation_id}: {error_msg}")
                 return
 
-            real_url = download_data["src"]
-            img = requests.get(real_url, timeout=20)
+            img_url = download_data["src"]
 
-        else:
-            logging.debug(f"🖼️ Normal content — using content[src] for {deviation_id}")
+        if not img_url:
+            logging.warning(f"⚠️ No image URL found for {deviation_id}")
+            return
 
-            if not content or "src" not in content:
-                logging.warning(f"⚠️ No content[src] for {deviation_id}")
-                return
-
-            img = requests.get(content["src"], timeout=20)
-
+        img = requests.get(img_url, timeout=20)
         img.raise_for_status()
 
         with open(img_path, "wb") as f:
@@ -457,7 +451,7 @@ def save_deviation(token, artist, deviation):
     try:
         with open(img_path, "rb") as img_file:
             response = requests.post(
-                "http://autotagger-deviantart:5000/evaluate",
+                "http://10.10.10.178:5000/evaluate",
                 files={"file": img_file},
                 data={"format": "json"},
                 timeout=60
@@ -479,7 +473,7 @@ def save_deviation(token, artist, deviation):
         logging.warning(f"⚠️ Tagger failed for {img_path}: {e}")
 
     mark_downloaded(deviation_id, artist, title, url, tags)
-    logging.info(f"✅ Saved {deviation_id} ({title}) for {artist} ({len(tags)} tags)")
+    logging.info(f"✅ Saved {deviation_id}{suffix} ({title}) for {artist} ({len(tags)} tags)")
 
 
 # --------------------------
@@ -511,7 +505,7 @@ def main():
                     "username": artist,
                     "offset": current_offset,
                     "limit": 24,
-                    "mature_content": "true",   # ← key addition
+                    "mature_content": "true",
                 }
                 data = deviantart_get(url, token, params)
                 results = data.get("results", [])
