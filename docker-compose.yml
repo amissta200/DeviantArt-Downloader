@@ -8,6 +8,7 @@ services:
       - CLIENT_ID=${ID}
       - CLIENT_SECRET=${SECRET}
       - USERNAME=${USER}
+      - REDIRECT_URI=${REDIRECT_URI_MAIN}
       - SAVE_DIR=/downloads
       - DB_PATH=/db/deviantart.db
       - LOG_PATH=/db/downloader.log
@@ -22,6 +23,36 @@ services:
     volumes:
       - ./downloads:/downloads
       - "C:/Users/user/Desktop/Docker/deviantart-downloader/db:/db"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://10.10.10.178:5000"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+  deviantart_downloader_secondary:
+    container_name: deviantart_downloader_secondary
+    restart: unless-stopped
+    build: .
+    env_file: .env
+    environment:
+      - CLIENT_ID=${ID_SECONDARY}
+      - CLIENT_SECRET=${SECRET_SECONDARY}
+      - USERNAME=${USER_SECONDARY}
+      - REDIRECT_URI=${REDIRECT_URI_SECONDARY}
+      - SAVE_DIR=/downloads
+      - DB_PATH=/db/deviantart.db
+      - LOG_PATH=/db/downloader.log
+      - SLEEP_TIME=2.5
+      - MAX_RETRIES=10
+      - RATE_LIMIT_SLEEP=120
+      - FORCE_RECHECK=false
+      - DOWNLOAD_SUBSCRIPTIONS=false
+      - DEBUG_MODE=true
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./downloads_secondary:/downloads
+      - "C:/Users/user/Desktop/Docker/deviantart-downloader-secondary/db:/db"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://10.10.10.178:5000"]
       interval: 10s

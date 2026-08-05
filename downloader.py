@@ -160,17 +160,33 @@ _code_verifier = None
 class _CallbackHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         global _auth_code
-        parsed = urlparse(self.path)
-        params = parse_qs(parsed.query)
-        _auth_code = params.get("code", [None])[0]
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.end_headers()
-        self.wfile.write(b"<h1>Authorization complete. You can close this tab.</h1>")
-        logging.info("✅ Authorization code received.")
 
-    def log_message(self, format, *args):
-        pass  # suppress default HTTP server logs
+        try:
+            print("Callback received!")
+            print(self.path)
+
+            parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
+
+            _auth_code = params.get("code", [None])[0]
+            print("Code:", _auth_code)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+
+            self.wfile.write(
+                b"<h1>Authorization complete. You can close this tab.</h1>"
+            )
+
+            print("Response sent.")
+
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
+    def log_message(self, *args):
+        pass
 
 
 def get_auth_code():
@@ -188,11 +204,12 @@ def get_auth_code():
     }
     auth_url = "https://www.deviantart.com/oauth2/authorize?" + urlencode(params)
     logging.info(f"🌐 Opening browser for authorization:\n{auth_url}")
-    webbrowser.open(auth_url)
+    # webbrowser.open(auth_url)
 
     parsed = urlparse(REDIRECT_URI)
     port = parsed.port or 8080
-    server = HTTPServer(("localhost", port), _CallbackHandler)
+    server = HTTPServer(("0.0.0.0", port), _CallbackHandler)
+    print("Listening on", port)
     server.handle_request()  # blocks until callback arrives
     return _auth_code
 
@@ -448,29 +465,48 @@ def save_deviation(token, artist, deviation):
         logging.warning(f"⚠️ Failed to download image {title}: {e}")
 
     # Auto-tagger
-    try:
-        with open(img_path, "rb") as img_file:
-            response = requests.post(
-                "http://10.10.10.178:5000/evaluate",
-                files={"file": img_file},
-                data={"format": "json"},
-                timeout=60
-            )
+    max_retries = 5
+    ai_tags = []
+    last_error = None
 
-        response.raise_for_status()
-        tagger_output = response.json()
+    for attempt in range(1, max_retries + 1):
+        try:
+            with open(img_path, "rb") as img_file:
+                response = requests.post(
+                    "http://10.10.10.178:5000/evaluate",
+                    files={"file": img_file},
+                    data={"format": "json"},
+                    timeout=180
+                )
 
-        ai_tags = []
-        if isinstance(tagger_output, list) and tagger_output:
-            ai_tags = list(tagger_output[0].get("tags", {}).keys())
+            response.raise_for_status()
+            tagger_output = response.json()
 
-        if ai_tags:
-            with open(txt_path, "a", encoding="utf-8") as f:
-                f.write("\n# AI tags\n")
-                f.write("\n".join(ai_tags) + "\n")
+            ai_tags = []
+            if isinstance(tagger_output, list) and tagger_output:
+                ai_tags = list(tagger_output[0].get("tags", {}).keys())
 
-    except Exception as e:
-        logging.warning(f"⚠️ Tagger failed for {img_path}: {e}")
+            if ai_tags:
+                break  # success, got at least 1 tag
+
+            last_error = "received 0 tags"
+            logging.warning(f"⚠️ Tagger returned 0 tags for {img_path} (attempt {attempt}/{max_retries})")
+
+        except Exception as e:
+            last_error = e
+            logging.warning(f"⚠️ Tagger failed for {img_path} (attempt {attempt}/{max_retries}): {e}")
+
+        if attempt < max_retries:
+            time.sleep(2 ** attempt)  # exponential backoff: 2s, 4s, 8s, 16s
+
+    if not ai_tags:
+        raise RuntimeError(
+            f"Tagger failed for {img_path} after {max_retries} attempts: {last_error}"
+        )
+
+    with open(txt_path, "a", encoding="utf-8") as f:
+        f.write("\n# AI tags\n")
+        f.write("\n".join(ai_tags) + "\n")
 
     mark_downloaded(deviation_id, artist, title, url, tags)
     logging.info(f"✅ Saved {deviation_id}{suffix} ({title}) for {artist} ({len(tags)} tags)")
