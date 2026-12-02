@@ -34,6 +34,16 @@ TOKEN_FILE = os.path.join(SAVE_DIR, "tokens.json")
 REDIRECT_URI = os.getenv("REDIRECT_URI", "http://localhost:8080/callback")
 OAUTH_SCOPE = "basic browse"
 
+TAGGER_URLS = os.getenv(
+    "TAGGER_URLS",
+    "http://10.10.10.178:5000/evaluate,"
+    "https://autotagger-deviantart.crash.moe/evaluate,"
+    "http://autotagger-deviantart.crash.moe/evaluate,"
+    "http://10.10.10.178:5001/evaluate,"
+    "https://autotagger.crash.moe/evaluate,"
+    "http://autotagger.crash.moe/evaluate"
+)
+
 if not all([CLIENT_ID, CLIENT_SECRET, USERNAME]):
     raise ValueError("Missing CLIENT_ID, CLIENT_SECRET, or USERNAME in environment variables.")
 
@@ -469,35 +479,56 @@ def save_deviation(token, artist, deviation):
     ai_tags = []
     last_error = None
 
+    taggers = [u.strip() for u in TAGGER_URLS.split(",") if u.strip()]
+
     for attempt in range(1, max_retries + 1):
-        try:
-            with open(img_path, "rb") as img_file:
-                response = requests.post(
-                    "http://10.10.10.178:5000/evaluate",
-                    files={"file": img_file},
-                    data={"format": "json"},
-                    timeout=180
+        ai_tags = []
+
+        for tagger_url in taggers:
+            try:
+                logging.info(f"🏷️ Trying tagger: {tagger_url}")
+
+                with open(img_path, "rb") as img_file:
+                    response = requests.post(
+                        tagger_url,
+                        files={"file": img_file},
+                        data={"format": "json"},
+                        timeout=180
+                    )
+
+                response.raise_for_status()
+                tagger_output = response.json()
+
+                if isinstance(tagger_output, list) and tagger_output:
+                    ai_tags = list(tagger_output[0].get("tags", {}).keys())
+
+                if ai_tags:
+                    logging.info(
+                        f"✅ Tagger succeeded using {tagger_url} ({len(ai_tags)} tags)"
+                    )
+                    break  # Success - don't try any more taggers
+
+                last_error = f"{tagger_url}: received 0 tags"
+                logging.warning(
+                    f"⚠️ Tagger returned 0 tags using {tagger_url}"
                 )
 
-            response.raise_for_status()
-            tagger_output = response.json()
+            except Exception as e:
+                last_error = f"{tagger_url}: {e}"
+                logging.warning(
+                    f"⚠️ Tagger failed using {tagger_url}: {e}"
+                )
 
-            ai_tags = []
-            if isinstance(tagger_output, list) and tagger_output:
-                ai_tags = list(tagger_output[0].get("tags", {}).keys())
-
-            if ai_tags:
-                break  # success, got at least 1 tag
-
-            last_error = "received 0 tags"
-            logging.warning(f"⚠️ Tagger returned 0 tags for {img_path} (attempt {attempt}/{max_retries})")
-
-        except Exception as e:
-            last_error = e
-            logging.warning(f"⚠️ Tagger failed for {img_path} (attempt {attempt}/{max_retries}): {e}")
+        # If any tagger succeeded, stop retrying
+        if ai_tags:
+            break
 
         if attempt < max_retries:
-            time.sleep(2 ** attempt)  # exponential backoff: 2s, 4s, 8s, 16s
+            logging.info(
+                f"Retrying all taggers in {2 ** attempt}s "
+                f"(attempt {attempt}/{max_retries})"
+            )
+            time.sleep(2 ** attempt)
 
     if not ai_tags:
         raise RuntimeError(
@@ -509,8 +540,9 @@ def save_deviation(token, artist, deviation):
         f.write("\n".join(ai_tags) + "\n")
 
     mark_downloaded(deviation_id, artist, title, url, tags)
-    logging.info(f"✅ Saved {deviation_id}{suffix} ({title}) for {artist} ({len(tags)} tags)")
-
+    logging.info(
+        f"✅ Saved {deviation_id}{suffix} ({title}) for {artist} ({len(tags)} tags)"
+    )
 
 # --------------------------
 # Main

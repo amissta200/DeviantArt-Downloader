@@ -18,17 +18,12 @@ services:
       - FORCE_RECHECK=false
       - DOWNLOAD_SUBSCRIPTIONS=false
       - DEBUG_MODE=true
+      - TAGGER_URLS=${TAGGER_URLS}
     ports:
       - "8080:8080"
     volumes:
       - ./downloads:/downloads
       - "C:/Users/user/Desktop/Docker/deviantart-downloader/db:/db"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://10.10.10.178:5000"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 20s
   deviantart_downloader_secondary:
     container_name: deviantart_downloader_secondary
     restart: unless-stopped
@@ -48,14 +43,9 @@ services:
       - FORCE_RECHECK=false
       - DOWNLOAD_SUBSCRIPTIONS=false
       - DEBUG_MODE=true
+      - TAGGER_URLS=${TAGGER_URLS}
     ports:
       - "8081:8081"
     volumes:
       - ./downloads_secondary:/downloads
       - "C:/Users/user/Desktop/Docker/deviantart-downloader-secondary/db:/db"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://10.10.10.178:5000"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 20s
